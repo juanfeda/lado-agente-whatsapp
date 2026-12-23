@@ -184,15 +184,16 @@ class ProveedorZernio(ProveedorWhatsApp):
 
         # Nota de voz / audio: guardamos la URL para poder transcribirlo.
         audio_url, audio_mime = "", ""
+        adjuntos = []
         for adj in mensaje.get("attachments") or []:
             if not isinstance(adj, dict):
                 continue
             payload_adj = adj.get("payload") or {}
             mime = str(payload_adj.get("mimeType") or adj.get("mimeType") or "")
             tipo_adj = str(adj.get("type") or "").lower()
-            if tipo_adj in {"audio", "voice"} or mime.startswith("audio/"):
+            adjuntos.append({"tipo": tipo_adj, "url": adj.get("url") or "", "mime": mime})
+            if not audio_url and (tipo_adj in {"audio", "voice"} or mime.startswith("audio/")):
                 audio_url, audio_mime = adj.get("url") or "", mime
-                break
 
         if tiene_adjunto:
             # Para confirmar con un payload real los nombres de campo de los adjuntos.
@@ -205,6 +206,7 @@ class ProveedorZernio(ProveedorWhatsApp):
                 mensaje_id=mensaje.get("platformMessageId") or mensaje.get("id") or "",
                 es_propio=False,  # ya filtramos los salientes arriba
                 tiene_adjunto=tiene_adjunto,
+                adjuntos=adjuntos,
                 audio_url=audio_url,
                 audio_mime=audio_mime,
                 contexto={

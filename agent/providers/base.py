@@ -22,6 +22,7 @@ class MensajeEntrante:
     es_propio: bool          # True si lo mando el agente (se ignora)
     contexto: dict = field(default_factory=dict)
     tiene_adjunto: bool = False  # True si trae foto, video, audio, documento, etc.
+    adjuntos: list = field(default_factory=list)  # [{"tipo","url","mime"}] de todos los adjuntos
     audio_url: str = ""          # URL del audio (nota de voz), si trae uno
     audio_mime: str = ""         # Tipo MIME del audio
     # "contexto" lleva lo que cada proveedor necesita para poder responder:
