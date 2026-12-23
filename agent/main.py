@@ -8,6 +8,7 @@ Funciona con cualquier proveedor (Zernio, Meta) gracias a la capa de providers.
 
 import asyncio
 import logging
+import base64
 import os
 import re
 from collections import defaultdict
@@ -43,6 +44,7 @@ from agent.memory import (
 )
 from agent.providers import obtener_proveedor
 from agent.providers.base import MensajeEntrante
+from agent.enlaces import extraer_urls, leer_enlaces
 from agent.transcripcion import transcribir, transcripcion_disponible
 from agent.tools import OPERADOR_ALQUILERES, crear_lead_crm, notificar_operador, operador_para
 
@@ -309,7 +311,7 @@ document.getElementById('reiniciar').onclick = () => {{
 """
 
 
-VERSION_CODIGO = "2026-11-26-v8 audios; 2026-10-16-v4 bienvenida-fija / sin-presentacion / adjuntos-JuanManuel / limite-6"
+VERSION_CODIGO = "2026-12-21-v9 imagenes+links; 2026-11-26-v8 audios; 2026-10-16-v4 bienvenida-fija / sin-presentacion / adjuntos-JuanManuel / limite-6"
 
 
 @app.get("/")
@@ -519,6 +521,51 @@ def _pide_humano(texto: str) -> bool:
     return bool(_RE_PIDE_HUMANO.search(texto or ""))
 
 
+MAX_VISUALES = 4
+MAX_BYTES_IMAGEN = 4_500_000   # Claude acepta hasta 5 MB por imagen
+MAX_BYTES_PDF = 8_000_000
+
+
+def _mime_visual(datos: bytes) -> str:
+    """Tipo real del archivo segun sus primeros bytes ("" si no lo puede ver la IA)."""
+    if datos[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if datos[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if datos[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if datos[:4] == b"RIFF" and datos[8:12] == b"WEBP":
+        return "image/webp"
+    if datos[:5] == b"%PDF-":
+        return "application/pdf"
+    return ""
+
+
+async def _bajar_visuales(adjuntos: list[dict]) -> tuple[list[tuple[str, str]], bool]:
+    """
+    Baja las fotos / PDFs del mensaje. Devuelve ([(mime, base64)], hay_otros) donde
+    hay_otros indica adjuntos que la IA no puede ver (video, audio, otros archivos).
+    """
+    visuales, hay_otros = [], False
+    for adj in adjuntos:
+        tipo, mime = (adj.get("tipo") or "").lower(), (adj.get("mime") or "").lower()
+        es_candidato = tipo == "image" or mime.startswith("image/") or mime == "application/pdf" or tipo == "document"
+        if not es_candidato or tipo == "sticker" or not adj.get("url"):
+            hay_otros = True
+            continue
+        if len(visuales) >= MAX_VISUALES:
+            continue
+        datos = await proveedor.descargar_media(adj["url"])
+        real = _mime_visual(datos) if datos else ""
+        limite = MAX_BYTES_PDF if real == "application/pdf" else MAX_BYTES_IMAGEN
+        if not real or len(datos) > limite:
+            logger.warning(f"ADJUNTO: no se puede usar (tipo={tipo!r}, mime={mime!r}, bytes={len(datos or b'')})")
+            hay_otros = True
+            continue
+        visuales.append((real, base64.b64encode(datos).decode("ascii")))
+    return visuales, hay_otros
+
+
 MENSAJE_NO_ENTENDI = (
     "No logré entender bien tu consulta, así que te derivo con alguien de nuestro equipo "
     "para que te ayude. En breve te contactan."
@@ -673,9 +720,7 @@ async def procesar_mensaje(msg: MensajeEntrante):
 
             # Audio: se transcribe y se responde por escrito como si fuera un mensaje de texto.
             es_audio = False
-            if msg.tiene_adjunto and not msg.audio_url:
-                logger.info(f"AUDIO: {msg.telefono} mando un adjunto sin URL de audio reconocible, se deriva")
-            elif msg.tiene_adjunto and not transcripcion_disponible():
+            if msg.tiene_adjunto and msg.audio_url and not transcripcion_disponible():
                 logger.warning("AUDIO: falta GROQ_API_KEY u OPENAI_API_KEY en Railway, se deriva")
             if msg.tiene_adjunto and msg.audio_url and transcripcion_disponible():
                 contenido = await proveedor.descargar_media(msg.audio_url)
@@ -690,20 +735,24 @@ async def procesar_mensaje(msg: MensajeEntrante):
                 else:
                     logger.warning(f"No se pudo transcribir el audio de {msg.telefono}; se deriva")
 
-            # Adjunto (foto, video, audio, archivo): el bot no lo puede ver. Se le avisa al
-            # cliente y se deriva a una persona del equipo.
+            # Adjuntos: las fotos y PDFs se los pasamos a la IA para que los vea. Si no hay
+            # nada que la IA pueda ver (video, archivo raro) o no se pudo bajar, se deriva.
+            imagenes: list[tuple[str, str]] = []
+            hay_otros_adjuntos = False
             if msg.tiene_adjunto:
-                await guardar_mensaje(msg.telefono, "user", msg.texto or "[El cliente envió un adjunto]")
-                await _avisar_y_derivar(
-                    msg, "otro", "", "El cliente envió un adjunto (foto, video o archivo): derivado a Juan Manuel",
-                    MENSAJE_ADJUNTO,
-                )
-                logger.info(f"{msg.telefono}: envio un adjunto, se deriva a una persona")
-                return
+                imagenes, hay_otros_adjuntos = await _bajar_visuales(msg.adjuntos)
+                if not imagenes:
+                    await guardar_mensaje(msg.telefono, "user", msg.texto or "[El cliente envió un adjunto]")
+                    await _avisar_y_derivar(
+                        msg, "otro", "", "El cliente envió un adjunto (video, archivo u otro) que el bot no puede ver: derivado a Juan Manuel",
+                        MENSAJE_ADJUNTO,
+                    )
+                    logger.info(f"{msg.telefono}: envio un adjunto que no se puede ver, se deriva a una persona")
+                    return
 
             # Primer mensaje que es solo un saludo: bienvenida fija, sin opciones y sin
             # pasar por la IA (asi no ofrece "comprar o alquilar").
-            if es_primero and _es_solo_saludo(msg.texto):
+            if es_primero and not imagenes and _es_solo_saludo(msg.texto):
                 enviado = await proveedor.enviar_mensaje(msg.telefono, MENSAJE_BIENVENIDA, msg.contexto)
                 if not enviado:
                     await liberar_evento(evento_id)
@@ -763,12 +812,26 @@ async def procesar_mensaje(msg: MensajeEntrante):
                     " El cliente mandó un AUDIO; el texto del mensaje es su transcripción "
                     "automática (puede tener errores). Respondé por escrito, de forma natural."
                 )
+            if imagenes:
+                nota += (
+                    f" El cliente mandó {len(imagenes)} imagen(es)/PDF adjunto(s): están en su mensaje, "
+                    "miralos y respondé según lo que se ve."
+                )
+                if hay_otros_adjuntos:
+                    nota += " También mandó otro adjunto (video o archivo) que no podés ver; aclaralo."
+            contexto_enlaces = ""
+            if extraer_urls(msg.texto):
+                contexto_enlaces = await leer_enlaces(msg.texto)
+                logger.info(f"ENLACES de {msg.telefono}: {contexto_enlaces[:300]!r}")
+            marca = f"[Envió {len(imagenes)} imagen(es)/PDF] " if imagenes else ""
+            texto_historial = (marca + (msg.texto or "")).strip()
             respuesta, es_respuesta_real, derivar = await generar_respuesta(
-                msg.texto, historial, nota_sistema=nota, telefono_cliente=msg.telefono
+                msg.texto, historial, nota_sistema=nota, telefono_cliente=msg.telefono,
+                imagenes=imagenes or None, contexto_enlaces=contexto_enlaces,
             )
 
             if derivar is not None:
-                await guardar_mensaje(msg.telefono, "user", msg.texto)
+                await guardar_mensaje(msg.telefono, "user", texto_historial)
                 await _derivar_desde_ia(msg, derivar, respuesta, es_primero)
                 return
 
@@ -783,7 +846,7 @@ async def procesar_mensaje(msg: MensajeEntrante):
                 return
 
             if es_respuesta_real:
-                await guardar_mensaje(msg.telefono, "user", msg.texto)
+                await guardar_mensaje(msg.telefono, "user", texto_historial)
                 await guardar_mensaje(msg.telefono, "assistant", respuesta)
 
             logger.info(f"Respuesta enviada a {msg.telefono}: {respuesta}")
